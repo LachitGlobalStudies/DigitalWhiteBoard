@@ -48,11 +48,11 @@ html, body {
   touch-action: pan-x !important;
 }
 
-#toolbar.hidden {
+/* #toolbar.hidden {
   transform: translateY(-110%) !important;
   opacity: 0 !important;
   pointer-events: none !important;
-}
+} */
 
 #toolbar .btn,
 #toolbar .btn-group,
