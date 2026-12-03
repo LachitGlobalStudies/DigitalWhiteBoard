@@ -48,13 +48,20 @@ let pages = [{ bgImage: null, bgColor: '#ffffff', json: null, thumbnail: null, h
 let currentPageIndex = 0;
 let isHistoryLocked = false;
 
+const MAX_HISTORY_STEPS = 20; // সর্বোচ্চ ২০টি স্টেপ সেভ থাকবে
+
 function recordState() {
   if (isHistoryLocked) return;
   const curPage = pages[currentPageIndex];
-  curPage.bgImage = canvas.backgroundImage ? canvas.backgroundImage.toDataURL() : null;
   curPage.bgColor = canvas.backgroundColor || '#ffffff';
   curPage.json = canvas.toJSON(['backgroundImage']);
+  
   curPage.history.push(JSON.stringify(curPage.json));
+  
+  // ২০টির বেশি হলে পুরনো ডেটা RAM থেকে মুছে ফেলবে
+  if (curPage.history.length > MAX_HISTORY_STEPS) {
+    curPage.history.shift();
+  }
   curPage.redoList = [];
 }
 
@@ -743,26 +750,6 @@ function updateCountUI(count) {
   }
 }
 
-function createDummyStream() {
-  const dummyCanvas = document.createElement('canvas');
-  dummyCanvas.width = 640;
-  dummyCanvas.height = 480;
-  const ctx = dummyCanvas.getContext('2d');
-  let x = 0;
-  function draw() {
-    ctx.fillStyle = '#1e1e1e';
-    ctx.fillRect(0, 0, dummyCanvas.width, dummyCanvas.height);
-    ctx.fillStyle = '#2ea44f';
-    ctx.font = '24px Arial';
-    ctx.fillText('Virtual Classroom - Camera Inactive', 50, 100);
-    ctx.fillStyle = '#007fff';
-    ctx.fillRect(x, 200, 100, 100);
-    x = (x + 2) % dummyCanvas.width;
-    requestAnimationFrame(draw);
-  }
-  draw();
-  return dummyCanvas.captureStream(30);
-}
 
 // --- Join & Initialize Room ---
 document.getElementById('createBtn').onclick = async function () {
@@ -773,7 +760,7 @@ document.getElementById('createBtn').onclick = async function () {
     localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
   } catch (err) {
     console.warn("Camera fallback used:", err);
-    localStream = createDummyStream();
+  
     try {
       const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       audioStream.getAudioTracks().forEach(track => localStream.addTrack(track));
@@ -830,7 +817,7 @@ document.getElementById('createBtn').onclick = async function () {
 // ==========================================
 let compositeCanvas = null;
 let compositeCtx = null;
-let boardStreamAnimFrame = null;
+let boardRenderInterval = null; // বাইরে ডিক্লেয়ার করা হলো যাতে stopBoardShare() এটিকে পায়
 
 shareBoardOnlyBtn.onclick = function () {
   if (!isBoardSharing) {
@@ -848,28 +835,30 @@ shareBoardOnlyBtn.onclick = function () {
       compositeCanvas.width = lowerCanvas.width;
       compositeCanvas.height = lowerCanvas.height;
 
-      function renderCompositeFrame() {
-        if (!isBoardSharing) return;
+      isBoardSharing = true;
 
+      // আগের কোনো ইন্টারভাল থাকলে ক্লিয়ার করা
+      if (boardRenderInterval) clearInterval(boardRenderInterval);
+
+      // শুধু ১৫ FPS লুপ চলবে (requestAnimationFrame বাদ দেওয়া হয়েছে)
+      boardRenderInterval = setInterval(() => {
+        if (!isBoardSharing) {
+          clearInterval(boardRenderInterval);
+          boardRenderInterval = null;
+          return;
+        }
         if (compositeCanvas.width !== lowerCanvas.width || compositeCanvas.height !== lowerCanvas.height) {
           compositeCanvas.width = lowerCanvas.width;
           compositeCanvas.height = lowerCanvas.height;
         }
-
         compositeCtx.clearRect(0, 0, compositeCanvas.width, compositeCanvas.height);
         compositeCtx.drawImage(lowerCanvas, 0, 0);
-
         if (upperCanvas) {
           compositeCtx.drawImage(upperCanvas, 0, 0);
         }
+      }, 66); // ~15 FPS
 
-        boardStreamAnimFrame = requestAnimationFrame(renderCompositeFrame);
-      }
-
-      isBoardSharing = true;
-      renderCompositeFrame();
-
-      boardStream = compositeCanvas.captureStream(30);
+      boardStream = compositeCanvas.captureStream(15);
       const boardVideoTrack = boardStream.getVideoTracks()[0];
 
       for (let userId in peerConnections) {
@@ -905,9 +894,9 @@ shareBoardOnlyBtn.onclick = function () {
 function stopBoardShare() {
   if (!isBoardSharing) return;
 
-  if (boardStreamAnimFrame) {
-    cancelAnimationFrame(boardStreamAnimFrame);
-    boardStreamAnimFrame = null;
+  if (boardRenderInterval) {
+    clearInterval(boardRenderInterval);
+    boardRenderInterval = null;
   }
 
   const videoTrack = localStream.getVideoTracks()[0];
@@ -935,7 +924,6 @@ function stopBoardShare() {
     mediaRecorder.start(1000);
   }
 }
-
 // Capture Student Frame to Whiteboard
 btnSnapStudent.onclick = () => {
   if (!activeSwappedStudentId) {
@@ -1329,9 +1317,21 @@ socket.on('student-join-request', ({ id, name }) => {
   showStudentNotification(name);
 });
 
+let sharedAudioCtx = null;
+
+function getAudioContext() {
+  if (!sharedAudioCtx) {
+    sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  if (sharedAudioCtx.state === 'suspended') {
+    sharedAudioCtx.resume();
+  }
+  return sharedAudioCtx;
+}
+
 function playHandRaiseChime() {
   try {
-    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const audioCtx = getAudioContext(); // নতুন Context না বানিয়ে আগেরটিই ব্যবহার করবে
     const now = audioCtx.currentTime;
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
@@ -1350,18 +1350,9 @@ function playHandRaiseChime() {
   }
 }
 
-function showHandRaiseNotification(studentName) {
-  if ("Notification" in window && Notification.permission === "granted") {
-    new Notification("✋ Hand Raised!", {
-      body: `${studentName} raised their hand to ask a question.`,
-      icon: "/favicon.ico"
-    });
-  }
-}
-
 function playJoinChime() {
   try {
-    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const audioCtx = getAudioContext();
     const now = audioCtx.currentTime;
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
@@ -1378,21 +1369,6 @@ function playJoinChime() {
     console.warn("Audio chime failed:", e);
   }
 }
-
-function activatePenTool() {
-  resetTools();
-  const penBtn = document.getElementById('btnPen');
-  if (penBtn) penBtn.classList.add('active');
-  canvas.isDrawingMode = true;
-  canvas.freeDrawingBrush = new fabric.PencilBrush(canvas);
-  canvas.freeDrawingBrush.color = colorPicker.value;
-  canvas.freeDrawingBrush.width = parseInt(sizePicker.value, 10);
-}
-
-document.getElementById('btnPen').addEventListener('click', activatePenTool);
-
-// Default to Pen immediately on startup
-activatePenTool();
 
 // ==========================================
 // 6. Realtime Sync Chat & File Sharing
@@ -1602,10 +1578,10 @@ window.addEventListener('keydown', (e) => {
     case 'arrowleft': document.getElementById('btnPrevPage').click(); break;
   }
 });
-// function hideToolbar() {
-//   if (toolbar) toolbar.classList.add('hidden');
-//   if (shapeDropdown) shapeDropdown.style.display = 'none';
-// }
+function hideToolbar() {
+  if (toolbar) toolbar.classList.add('hidden');
+  if (shapeDropdown) shapeDropdown.style.display = 'none';
+}
 
 // 1. Select Tool
 document.getElementById('btnSelect').addEventListener('click', function() {
@@ -1638,7 +1614,159 @@ document.getElementById('btnEraser').addEventListener('click', function() {
   canvas.freeDrawingBrush = new fabric.PencilBrush(canvas);
   canvas.freeDrawingBrush.color = canvas.backgroundColor || '#ffffff';
   canvas.freeDrawingBrush.width = parseInt(sizePicker.value, 10) * 4;
-  hideToolbar();
+   hideToolbar();
+});
+// =========================================================
+// 1. PorterDuff (destination-out) Ink-Only Eraser Engine (Fixed DPI)
+// =========================================================
+const inkBufferCanvas = document.createElement('canvas');
+const inkBufferCtx = inkBufferCanvas.getContext('2d');
+
+const originalRenderObjects = canvas._renderObjects.bind(canvas);
+canvas._renderObjects = function(ctx, objects) {
+  const baseObjects = [];
+  const inkObjects = [];
+
+  for (let i = 0; i < objects.length; i++) {
+    const obj = objects[i];
+    if (obj.type === 'path' || obj.globalCompositeOperation === 'destination-out') {
+      inkObjects.push(obj);
+    } else {
+      baseObjects.push(obj);
+    }
+  }
+
+  originalRenderObjects(ctx, baseObjects);
+
+  if (inkObjects.length > 0) {
+    // ফোনের Retina/DPI স্কেলিং বজায় রাখা
+    const retina = this.getRetinaScaling ? this.getRetinaScaling() : (window.devicePixelRatio || 1);
+
+    if (inkBufferCanvas.width !== ctx.canvas.width || inkBufferCanvas.height !== ctx.canvas.height) {
+      inkBufferCanvas.width = ctx.canvas.width;
+      inkBufferCanvas.height = ctx.canvas.height;
+    }
+    inkBufferCtx.clearRect(0, 0, inkBufferCanvas.width, inkBufferCanvas.height);
+
+    inkBufferCtx.save();
+    // মূল ক্যানভাসের মতোই Retina স্কেল ও viewportTransform প্রয়োগ
+    inkBufferCtx.scale(retina, retina);
+    const vpt = this.viewportTransform;
+    if (vpt) {
+      inkBufferCtx.transform(vpt[0], vpt[1], vpt[2], vpt[3], vpt[4], vpt[5]);
+    }
+    for (let i = 0; i < inkObjects.length; i++) {
+      inkObjects[i].render(inkBufferCtx);
+    }
+    inkBufferCtx.restore();
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(inkBufferCanvas, 0, 0);
+    ctx.restore();
+  }
+};
+// =========================================================
+// 2. Lasso Area Clear Eraser (Memory Optimized)
+// =========================================================
+const ClearEraserBrush = fabric.util.createClass(fabric.BaseBrush, {
+  initialize: function(canvas) {
+    this.canvas = canvas;
+    this._points = [];
+  },
+
+  onMouseDown: function(pointer) {
+    this._points = [pointer];
+    this._render();
+  },
+
+  onMouseMove: function(pointer) {
+    if (!this._points.length) return;
+    // অ্যাপ হ্যাং হওয়া রোধ করতে খুব কাছাকাছি পয়েন্ট বাদ দেওয়া হলো
+    const lastPt = this._points[this._points.length - 1];
+    if (Math.hypot(pointer.x - lastPt.x, pointer.y - lastPt.y) < 4) return;
+
+    this._points.push(pointer);
+    this._render();
+  },
+
+  _render: function() {
+    const ctx = this.canvas.contextTop;
+    this.canvas.clearContext(ctx);
+    if (!this._points.length) return;
+
+    this._saveAndTransform(ctx);
+    ctx.beginPath();
+
+    if (this._points.length === 1) {
+      const p = this._points[0];
+      const r = Math.max(8, this.width / 2);
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    } else {
+      ctx.moveTo(this._points[0].x, this._points[0].y);
+      for (let i = 1; i < this._points.length; i++) {
+        ctx.lineTo(this._points[i].x, this._points[i].y);
+      }
+      ctx.closePath();
+    }
+
+    ctx.fillStyle = 'rgba(255, 80, 80, 0.25)';
+    ctx.fill();
+
+    ctx.strokeStyle = '#ea4335';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.stroke();
+
+    ctx.restore();
+  },
+
+  onMouseUp: function() {
+    this.canvas.clearContext(this.canvas.contextTop);
+    if (!this._points.length) return false;
+
+    let eraseObj;
+
+    if (this._points.length < 3) {
+      const p = this._points[0];
+      const r = Math.max(8, this.width / 2);
+      eraseObj = new fabric.Circle({
+        left: p.x - r,
+        top: p.y - r,
+        radius: r,
+        fill: 'rgba(0,0,0,1)',
+        globalCompositeOperation: 'destination-out',
+        selectable: false,
+        evented: false
+      });
+    } else {
+      eraseObj = new fabric.Polygon(this._points, {
+        fill: 'rgba(0,0,0,1)',
+        stroke: 'rgba(0,0,0,1)',
+        strokeWidth: 1,
+        globalCompositeOperation: 'destination-out',
+        selectable: false,
+        evented: false
+      });
+    }
+
+    this.canvas.add(eraseObj);
+    this.canvas.renderAll();
+    this._points = [];
+    return false;
+  }
+});
+
+// =========================================================
+// 3. Tool Button Listeners
+// =========================================================
+document.getElementById('btnClearEraser')?.addEventListener('click', function() {
+  resetTools();
+  this.classList.add('active');
+  canvas.isDrawingMode = true;
+  const lassoEraser = new ClearEraserBrush(canvas);
+  lassoEraser.width = parseInt(sizePicker.value, 10) * 4;
+  canvas.freeDrawingBrush = lassoEraser;
 });
 
 // 4. Shapes Dropdown Toggle (Position dynamically under the Shapes button)
@@ -1674,12 +1802,12 @@ shapeDropdown.querySelectorAll('button').forEach(btn => {
       canvas.setActiveObject(shape);
       canvas.renderAll();
     }
-    hideToolbar();
+      hideToolbar();
   });
 });
 
 // 6. Auto-hide toolbar after Undo, Redo, Classroom, Browser, Prev/Next Page, or Import
-['btnUndo', 'btnRedo', 'btnToggleClassroom', 'btnOpenBrowser', 'btnPrevPage', 'btnNextPage'].forEach(id => {
+['btnToggleClassroom', 'btnOpenBrowser'].forEach(id => {
   const el = document.getElementById(id);
   if (el) el.addEventListener('click', hideToolbar);
 });
@@ -1689,52 +1817,62 @@ shapeDropdown.querySelectorAll('button').forEach(btn => {
   if (el) el.addEventListener('change', hideToolbar);
 });
 // ==========================================
-// 8. Reliable Double-Tap Anywhere on Board
+// 8. Reliable Double-Tap Anywhere on Board (No Shift)
 // ==========================================
 let lastBoardTapTime = 0;
 let lastBoardTapX = 0;
 let lastBoardTapY = 0;
+let touchStartX = 0;
+let touchStartY = 0;
 
-function handleBoardDoubleTapCheck(clientX, clientY) {
+workspace.addEventListener('touchstart', (e) => {
+  if (e.touches.length === 1) {
+    touchStartX = e.touches[0].clientX;
+    touchStartY = e.touches[0].clientY;
+  }
+}, { capture: true, passive: true });
+
+workspace.addEventListener('touchend', (e) => {
+  if (e.changedTouches.length !== 1) return;
+  const endX = e.changedTouches[0].clientX;
+  const endY = e.changedTouches[0].clientY;
+
+  // যদি আঙুল টেনে কিছু লেখা হয় (10px-এর বেশি নড়ে), তবে এটিকে ট্যাপ ধরবে না
+  if (Math.hypot(endX - touchStartX, endY - touchStartY) > 10) {
+    lastBoardTapTime = 0;
+    return;
+  }
+
   const currentTime = Date.now();
   const tapInterval = currentTime - lastBoardTapTime;
-  const dist = Math.hypot(clientX - lastBoardTapX, clientY - lastBoardTapY);
+  const dist = Math.hypot(endX - lastBoardTapX, endY - lastBoardTapY);
 
-  if (tapInterval > 40 && tapInterval < 450 && dist < 60) {
+  if (tapInterval > 50 && tapInterval < 350 && dist < 40) {
+    // ডাবল ট্যাপের প্রথম ট্যাপে তৈরি হওয়া ক্ষুদ্র ফোঁটাটি মুছে ফেলা
     if (canvas.isDrawingMode) {
-      setTimeout(() => {
-        const objects = canvas.getObjects();
-        if (objects.length > 0) {
-          const lastObj = objects[objects.length - 1];
-          if (lastObj && lastObj.getScaledWidth() < 12 && lastObj.getScaledHeight() < 12) {
-            isHistoryLocked = true;
-            canvas.remove(lastObj);
-            canvas.renderAll();
-            isHistoryLocked = false;
-          }
+      const objects = canvas.getObjects();
+      if (objects.length > 0) {
+        const lastObj = objects[objects.length - 1];
+        if (lastObj && lastObj.type === 'path' && lastObj.width < 8 && lastObj.height < 8) {
+          isHistoryLocked = true;
+          canvas.remove(lastObj);
+          canvas.renderAll();
+          isHistoryLocked = false;
         }
-      }, 20);
+      }
     }
     toggleToolbar();
     lastBoardTapTime = 0;
   } else {
     lastBoardTapTime = currentTime;
-    lastBoardTapX = clientX;
-    lastBoardTapY = clientY;
-  }
-}
-
-workspace.addEventListener('touchstart', (e) => {
-  if (e.touches.length === 1) {
-    handleBoardDoubleTapCheck(e.touches[0].clientX, e.touches[0].clientY);
+    lastBoardTapX = endX;
+    lastBoardTapY = endY;
   }
 }, { capture: true, passive: true });
 
 workspace.addEventListener('dblclick', () => {
   toggleToolbar();
 });
-
-
 // ==========================================
 // 9. Smooth Touch-Drag Scrolling for Toolbar
 // ==========================================

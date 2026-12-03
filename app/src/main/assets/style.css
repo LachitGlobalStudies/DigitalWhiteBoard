@@ -48,11 +48,11 @@ html, body {
   touch-action: pan-x !important;
 }
 
-/* #toolbar.hidden {
+#toolbar.hidden {
   transform: translateY(-110%) !important;
   opacity: 0 !important;
   pointer-events: none !important;
-} */
+}
 
 #toolbar .btn,
 #toolbar .btn-group,
@@ -171,9 +171,9 @@ html, body {
 .btn-group {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   border-right: 1px solid #444;
-  padding-right: 8px;
+  padding-right: 3px;
 }
 
 input[type="file"] {
