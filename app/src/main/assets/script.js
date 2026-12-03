@@ -1602,10 +1602,10 @@ window.addEventListener('keydown', (e) => {
     case 'arrowleft': document.getElementById('btnPrevPage').click(); break;
   }
 });
-function hideToolbar() {
-  if (toolbar) toolbar.classList.add('hidden');
-  if (shapeDropdown) shapeDropdown.style.display = 'none';
-}
+// function hideToolbar() {
+//   if (toolbar) toolbar.classList.add('hidden');
+//   if (shapeDropdown) shapeDropdown.style.display = 'none';
+// }
 
 // 1. Select Tool
 document.getElementById('btnSelect').addEventListener('click', function() {
